@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,11 @@ from bot.models import DedupState, PostStatus
 from bot.parsers.rss import FeedItem, PollOutcome
 from bot.services import pipeline
 from bot.services.images import save_image_bytes
-from bot.services.pipeline import handle_feed_item, handle_feed_items
+from bot.services.pipeline import (
+    handle_collected,
+    handle_feed_item,
+    handle_feed_items,
+)
 from bot.services.queue import take_callback
 from tests.fakes import PNG, FakeBot
 from tests.helpers import T0, make_settings, run
@@ -33,7 +38,12 @@ NEWS_LEAD = "Студия Rockstar Games показала новый кадр и
 @pytest.fixture()
 def settings(tmp_path: Path) -> Settings:
     return make_settings(
-        admin_ids=(1,), images_dir=tmp_path / "images", queue_visible_limit=10
+        admin_ids=(1,),
+        images_dir=tmp_path / "images",
+        queue_visible_limit=10,
+        # Старые тесты конвейера проверяют include-семантику и не должны
+        # зависеть от широкого фильтра, включённого по умолчанию в бою.
+        news_filter_mode="include",
     )
 
 
@@ -283,7 +293,7 @@ def test_batch_announces_only_newest_visible_posts(
 ) -> None:
     bot = FakeBot()
 
-    created = run(handle_feed_items(bot, db, settings, many_items(15)))
+    created = run(handle_feed_items(bot, db, settings, many_items(15), limit=15))
 
     assert len(created) == 15
     sent = bot.of(SendMessage)
@@ -343,10 +353,14 @@ def test_import_budget_is_not_spent_on_duplicate_url(
 def test_poll_news_loop_announces_batch_and_stops(
     db, settings, always_new, monkeypatch
 ) -> None:
+    # Проверяем старый лимит видимой очереди, а не новую квоту прохода.
+    settings = replace(settings, max_posts_per_poll=10)
     items = many_items(12)
     stop = asyncio.Event()
 
-    async def fake_poll(db_, settings_, *, sources=None, on_item=None):
+    async def fake_poll(
+        db_, settings_, *, sources=None, on_item=None, mark_seen=True
+    ):
         for item in items:
             await on_item(item)
         stop.set()
@@ -375,12 +389,15 @@ def test_poll_news_loop_announces_batch_and_stops(
 def test_second_pass_is_not_limited_by_import_budget(
     db, settings, always_new, monkeypatch
 ) -> None:
+    settings = replace(settings, max_posts_per_poll=10)
     first = many_items(12)
     second = many_items(3, start=100)
     rounds = {"n": 0}
     stop = asyncio.Event()
 
-    async def fake_poll(db_, settings_, *, sources=None, on_item=None):
+    async def fake_poll(
+        db_, settings_, *, sources=None, on_item=None, mark_seen=True
+    ):
         rounds["n"] += 1
         batch = first if rounds["n"] == 1 else second
         for item in batch:
@@ -415,7 +432,9 @@ def test_retry_after_snoozes_only_that_source(
     stop = asyncio.Event()
     calls: list[set[str]] = []
 
-    async def fake_poll(db_, settings_, *, sources=None, on_item=None):
+    async def fake_poll(
+        db_, settings_, *, sources=None, on_item=None, mark_seen=True
+    ):
         calls.append({source.key for source in sources})
         if len(calls) == 1:
             return [
@@ -453,3 +472,151 @@ def test_loop_without_enabled_sources_returns(
         )
 
     run(scenario())
+
+
+def test_loop_defers_seen_marking_until_after_processing(
+    db, settings, always_new, monkeypatch
+) -> None:
+    """Пакетный проход не должен помечать URL до check_news (иначе всё — дубли)."""
+    settings = replace(settings, max_posts_per_poll=10)
+    items = many_items(4)
+    seen_flags: list[bool] = []
+    stop = asyncio.Event()
+
+    async def fake_poll(
+        db_, settings_, *, sources=None, on_item=None, mark_seen=True
+    ):
+        seen_flags.append(mark_seen)
+        for item in items:
+            await on_item(item)
+        stop.set()
+        return [PollOutcome(source=source.name, entries=len(items)) for source in sources]
+
+    monkeypatch.setattr(pipeline, "poll_all_sources", fake_poll)
+    monkeypatch.setattr(pipeline, "jitter_delay", lambda settings_: 0.0)
+
+    async def scenario() -> None:
+        await asyncio.wait_for(
+            pipeline.poll_news_loop(FakeBot(), db, settings, stop_event=stop),
+            timeout=5,
+        )
+
+    run(scenario())
+
+    assert seen_flags == [False]
+    assert run(db.count_pending()) == len(items)
+    for item in items:
+        assert run(db.is_url_seen(item.url, item.guid)) is True
+
+
+# ----------------------------------------------------------------------
+# Широкий фильтр, ранжирование и квоты
+# ----------------------------------------------------------------------
+def test_exclude_mode_queues_industry_news(db, settings, always_new) -> None:
+    settings = replace(settings, news_filter_mode="exclude")
+    item = make_item(
+        title="Nintendo announces a new console for 2027",
+        lead="Компания показала устройство и обещала подробности позже.",
+        url="https://example.com/nintendo-console",
+        guid="nintendo-1",
+    )
+
+    post = run(handle_feed_item(FakeBot(), db, settings, item))
+
+    assert post is not None
+    assert post.title_original.startswith("Nintendo")
+
+
+def test_exclude_mode_drops_deals_before_creating_post(
+    db, settings, always_new
+) -> None:
+    settings = replace(settings, news_filter_mode="exclude")
+    item = make_item(
+        title="Best gaming deals of the week",
+        lead="Скидки на геймпады и наушники.",
+        url="https://example.com/deals",
+        guid="deals-1",
+    )
+
+    assert run(handle_feed_item(FakeBot(), db, settings, item)) is None
+    assert run(db.count_pending()) == 0
+
+
+def test_quota_creates_only_selected_posts_and_downloads_their_images(
+    db, settings, always_new, monkeypatch
+) -> None:
+    downloaded: list[str] = []
+    saved = run(save_image_bytes(PNG, settings))
+
+    async def fake_download(url, settings_, **kwargs):
+        downloaded.append(url)
+        return saved
+
+    monkeypatch.setattr(pipeline, "try_download_image", fake_download)
+    items = [
+        make_item(
+            url=f"https://example.com/quota/{index}",
+            guid=f"quota-{index}",
+            title=f"GTA 6, новость для квоты номер {index}",
+            image_url=f"https://cdn.example.com/{index}.png",
+        )
+        for index in range(1, 6)
+    ]
+
+    created = run(handle_feed_items(FakeBot(), db, settings, items, limit=2))
+
+    assert len(created) == 2
+    assert len(downloaded) == 2
+    assert {post.image_url for post in created} == set(downloaded)
+    assert run(db.count_pending()) == 2
+
+
+def test_priority_keyword_wins_the_quota(db, settings, always_new) -> None:
+    settings = replace(
+        settings,
+        news_filter_mode="exclude",
+        priority_keywords=("GTA 6",),
+    )
+    other = make_item(
+        title="Nintendo announces a new console",
+        lead="Компания показала устройство.",
+        url="https://example.com/nintendo",
+        guid="nintendo-2",
+    )
+    gta = make_item(
+        title="GTA 6 gets a new trailer",
+        lead="Rockstar показала новый ролик.",
+        url="https://example.com/gta-trailer",
+        guid="gta-trailer",
+    )
+
+    created = run(
+        handle_feed_items(FakeBot(), db, settings, [other, gta], limit=1)
+    )
+
+    assert [post.title_original for post in created] == ["GTA 6 gets a new trailer"]
+
+
+def test_daily_quota_stops_new_posts(
+    db, settings, always_new, make_post
+) -> None:
+    make_post()
+    make_post()
+    settings = replace(settings, max_posts_per_day=2)
+
+    created = run(handle_collected(FakeBot(), db, settings, many_items(3)))
+
+    assert created == []
+    assert run(db.count_pending()) == 2
+
+
+def test_daily_quota_leaves_only_remaining_slots(
+    db, settings, always_new, make_post
+) -> None:
+    make_post()
+    settings = replace(settings, max_posts_per_day=2, max_posts_per_poll=3)
+
+    created = run(handle_collected(FakeBot(), db, settings, many_items(3)))
+
+    assert len(created) == 1
+    assert run(db.count_pending()) == 2

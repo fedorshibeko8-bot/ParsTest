@@ -418,6 +418,18 @@ class Database:
             ).fetchone()
         return int(row[0])
 
+    async def count_created_since(self, since: datetime) -> int:
+        """Сколько постов создано начиная с момента ``since`` (суточная квота)."""
+        return await asyncio.to_thread(self._count_created_since_sync, since)
+
+    def _count_created_since_sync(self, since: datetime) -> int:
+        cutoff = to_iso(_as_datetime(since))
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) FROM posts WHERE created_at >= ?", (cutoff,)
+            ).fetchone()
+        return int(row[0])
+
     async def mark_intercepted(
         self, post_id: int, owner_id: int, *, now: datetime | None = None
     ) -> Post:

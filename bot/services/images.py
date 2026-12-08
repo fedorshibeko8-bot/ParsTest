@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -70,6 +71,10 @@ class ImageTooLargeError(ImageError):
         super().__init__(message)
         self.limit_bytes = limit_bytes
         self.size_bytes = size_bytes
+
+
+class ImageDiskSpaceError(ImageError):
+    """Свободного места меньше ``MIN_FREE_DISK_MB`` — новые файлы не пишем."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +126,37 @@ def extension_for(mime_type: str) -> str:
         return ALLOWED_IMAGE_TYPES[mime_type]
     except KeyError as exc:
         raise ImageTypeError(f"Неподдерживаемый тип картинки: {mime_type}") from exc
+
+
+# ----------------------------------------------------------------------
+# Предохранитель по диску
+# ----------------------------------------------------------------------
+def free_disk_bytes(path: Path) -> int | None:
+    """Свободное место на диске, где лежит ``path`` (``None`` — не узнать).
+
+    Каталога может ещё не быть (первый запуск), поэтому поднимаемся до
+    первого существующего родителя. Ошибка проверки не должна запрещать
+    скачивание: если ОС не отдала цифру, работаем как раньше.
+    """
+    probe = path
+    try:
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        return shutil.disk_usage(probe).free
+    except OSError as exc:
+        logger.warning("Не удалось проверить свободное место в %s: %s", path, exc)
+        return None
+
+
+def has_enough_disk_space(settings: Settings) -> bool:
+    """Есть ли запас ``MIN_FREE_DISK_MB`` (0 отключает предохранитель)."""
+    limit_mb = int(settings.min_free_disk_mb)
+    if limit_mb <= 0:
+        return True
+    free = free_disk_bytes(settings.images_dir)
+    if free is None:
+        return True
+    return free >= limit_mb * 1024 * 1024
 
 
 # ----------------------------------------------------------------------
@@ -181,6 +217,11 @@ async def download_image(
         raise ImageDownloadError("Пустой URL картинки.")
     if not url.lower().startswith(("http://", "https://")):
         raise ImageDownloadError(f"Неподдерживаемая схема URL: {url!r}")
+    if not has_enough_disk_space(settings):
+        raise ImageDiskSpaceError(
+            f"Свободного места меньше {settings.min_free_disk_mb} МБ: "
+            f"картинка {url} не скачивается."
+        )
 
     limit = settings.image_max_bytes if max_bytes is None else int(max_bytes)
     own_client = client is None
@@ -286,6 +327,11 @@ async def save_image_bytes(data: bytes, settings: Settings) -> DownloadedImage:
     """
     if not data:
         raise ImageTypeError("Пустой файл картинки.")
+    if not has_enough_disk_space(settings):
+        raise ImageDiskSpaceError(
+            f"Свободного места меньше {settings.min_free_disk_mb} МБ: "
+            "картинка админа не сохраняется."
+        )
     limit = settings.image_max_bytes
     if len(data) > limit:
         raise ImageTooLargeError(
@@ -422,6 +468,7 @@ __all__ = [
     "ALLOWED_IMAGE_TYPES",
     "DownloadedImage",
     "ImageCleanupResult",
+    "ImageDiskSpaceError",
     "ImageDownloadError",
     "ImageError",
     "ImageTooLargeError",
@@ -432,6 +479,8 @@ __all__ = [
     "detect_image_type",
     "download_image",
     "extension_for",
+    "free_disk_bytes",
+    "has_enough_disk_space",
     "remove_image_file",
     "save_image_bytes",
     "try_download_image",

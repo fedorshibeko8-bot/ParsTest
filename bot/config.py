@@ -38,6 +38,28 @@ DEFAULT_NEWS_KEYWORDS: tuple[str, ...] = (
     "Rockstar",
 )
 
+# Приоритетные темы: не решают, попадёт ли новость в очередь, а только
+# поднимают её в ранжировании прохода. По умолчанию — те же GTA/Rockstar.
+DEFAULT_PRIORITY_KEYWORDS: tuple[str, ...] = DEFAULT_NEWS_KEYWORDS
+
+# Что выбрасываем в режиме exclude. Список намеренно короткий: только
+# очевидный не-новостной шум (скидки, «как смотреть», кассовые сборы).
+# Всё остальное из игровых лент считается новостью и проходит.
+DEFAULT_NEWS_EXCLUDE_KEYWORDS: tuple[str, ...] = (
+    "deal",
+    "deals",
+    "discount",
+    "discounts",
+    "sale",
+    "coupon",
+    "promo code",
+    "how to watch",
+    "live stream",
+    "livestream",
+    "live blog",
+    "box office",
+)
+
 # Признаки незаполненной заглушки из ``.env.example``.
 _PLACEHOLDER_MARKERS = ("PASTE", "ЗАМЕНИ", "ЗАМЕНИТЬ", "XXXX", "<", ">")
 
@@ -128,6 +150,45 @@ def _split_keywords(
         )
         return default
     return tuple(keywords)
+
+
+def _split_terms(
+    raw: str,
+    default: tuple[str, ...],
+    *,
+    name: str,
+    errors: list[str],
+) -> tuple[str, ...]:
+    """Разобрать список терминов, где пустой список — допустимое значение.
+
+    Пустая переменная означает «не задано» и даёт ``default``. Значение
+    ``-`` явно означает «список пуст» (например, отключить все исключения).
+    """
+    text = raw.strip()
+    if not text:
+        return default
+    if text == "-":
+        return ()
+
+    terms: list[str] = []
+    seen: set[str] = set()
+    for chunk in re.split(r"[,;]", text):
+        term = " ".join(chunk.split())
+        if not term:
+            continue
+        key = term.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        terms.append(term)
+
+    if not terms:
+        errors.append(
+            f"{name}: после разбора не осталось ни одного значения "
+            "(пустой список задаётся символом «-»)."
+        )
+        return default
+    return tuple(terms)
 
 
 def _resolve_path(raw: str, default: str) -> Path:
@@ -246,6 +307,19 @@ class Settings:
     # Публикация (T10): тихий режим — без уведомления подписчиков
     publish_silent: bool = False
 
+    # Отбор и объём (расширение T04/T11):
+    # include — как раньше, только совпадения с news_keywords;
+    # exclude — проходит всё, кроме news_exclude_keywords.
+    news_filter_mode: str = "exclude"
+    news_exclude_keywords: tuple[str, ...] = DEFAULT_NEWS_EXCLUDE_KEYWORDS
+    priority_keywords: tuple[str, ...] = DEFAULT_PRIORITY_KEYWORDS
+    max_posts_per_poll: int = 3
+    max_posts_per_day: int = 30
+
+    # Предохранитель диска: ниже этого запаса новые картинки не качаются.
+    # 0 отключает проверку. 300 МБ оставляют место БД, логам и бэкапам.
+    min_free_disk_mb: int = 300
+
     warnings: tuple[str, ...] = field(default_factory=tuple)
 
     def is_admin(self, user_id: int | None) -> bool:
@@ -332,6 +406,29 @@ def load_settings(env_path: Path | None = None) -> Settings:
     news_keywords = _split_keywords(
         reader.text("NEWS_KEYWORDS"), DEFAULT_NEWS_KEYWORDS, errors
     )
+    news_filter_mode = reader.text("NEWS_FILTER_MODE", "exclude").lower()
+    if news_filter_mode not in {"include", "exclude"}:
+        errors.append(
+            f"NEWS_FILTER_MODE: {news_filter_mode!r} — ожидается include или exclude."
+        )
+        news_filter_mode = "exclude"
+    elif news_filter_mode == "exclude" and reader.text("NEWS_KEYWORDS"):
+        reader.warnings.append(
+            "NEWS_FILTER_MODE=exclude: NEWS_KEYWORDS не участвует в отборе; "
+            "приоритет GTA задаёт PRIORITY_KEYWORDS."
+        )
+    news_exclude_keywords = _split_terms(
+        reader.text("NEWS_EXCLUDE_KEYWORDS"),
+        DEFAULT_NEWS_EXCLUDE_KEYWORDS,
+        name="NEWS_EXCLUDE_KEYWORDS",
+        errors=errors,
+    )
+    priority_keywords = _split_terms(
+        reader.text("PRIORITY_KEYWORDS"),
+        DEFAULT_PRIORITY_KEYWORDS,
+        name="PRIORITY_KEYWORDS",
+        errors=errors,
+    )
 
     # --- Ключи ИИ: вне DRY_RUN достаточно одного провайдера ----------------
     gemini_api_key = _clean_optional(reader.text("GEMINI_API_KEY"))
@@ -381,6 +478,10 @@ def load_settings(env_path: Path | None = None) -> Settings:
 
     image_max_mb = reader.integer("IMAGE_MAX_MB", 10, minimum=1)
     image_keep_hours = reader.integer("IMAGE_KEEP_HOURS", 48, minimum=1)
+    min_free_disk_mb = reader.integer("MIN_FREE_DISK_MB", 300, minimum=0)
+
+    max_posts_per_poll = reader.integer("MAX_POSTS_PER_POLL", 3, minimum=1)
+    max_posts_per_day = reader.integer("MAX_POSTS_PER_DAY", 30, minimum=1)
 
     if errors:
         raise ConfigError("\n".join(f"- {message}" for message in errors))
@@ -396,6 +497,12 @@ def load_settings(env_path: Path | None = None) -> Settings:
         admin_ids=admin_ids,
         dry_run=dry_run,
         news_keywords=news_keywords,
+        news_filter_mode=news_filter_mode,
+        news_exclude_keywords=news_exclude_keywords,
+        priority_keywords=priority_keywords,
+        max_posts_per_poll=max_posts_per_poll,
+        max_posts_per_day=max_posts_per_day,
+        min_free_disk_mb=min_free_disk_mb,
         gemini_api_key=gemini_api_key,
         gemini_model=reader.text("GEMINI_MODEL", "gemini-3.5-flash-lite"),
         groq_api_key=groq_api_key,

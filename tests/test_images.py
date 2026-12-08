@@ -14,8 +14,10 @@ import httpx
 import pytest
 
 from bot.config import ConfigError, load_settings
+from bot.services import images as images_module
 from bot.services.images import (
     ALLOWED_IMAGE_TYPES,
+    ImageDiskSpaceError,
     ImageDownloadError,
     ImageTooLargeError,
     ImageTypeError,
@@ -447,6 +449,65 @@ def test_remove_image_file_deletes_inside_dir(tmp_path: Path) -> None:
 
     assert remove_image_file(path, images_dir) is True
     assert not path.exists()
+
+
+# ----------------------------------------------------------------------
+# Предохранитель по диску
+# ----------------------------------------------------------------------
+def test_low_disk_space_blocks_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = make_settings(
+        images_dir=tmp_path / "images", min_free_disk_mb=300
+    )
+    monkeypatch.setattr(
+        images_module, "free_disk_bytes", lambda path: 100 * 1024 * 1024
+    )
+
+    async def scenario():
+        client = mock_client(lambda request: image_response(PNG))
+        try:
+            await download_image(
+                "https://cdn.example.com/a.png", settings, client=client
+            )
+        finally:
+            await client.aclose()
+
+    with pytest.raises(ImageDiskSpaceError):
+        run(scenario())
+
+
+def test_low_disk_space_returns_none_in_soft_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = make_settings(
+        images_dir=tmp_path / "images", min_free_disk_mb=300
+    )
+    monkeypatch.setattr(
+        images_module, "free_disk_bytes", lambda path: 100 * 1024 * 1024
+    )
+
+    assert run(try_download_image("https://cdn.example.com/a.png", settings)) is None
+
+
+def test_zero_disk_limit_disables_the_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = make_settings(images_dir=tmp_path / "images", min_free_disk_mb=0)
+    monkeypatch.setattr(
+        images_module, "free_disk_bytes", lambda path: 0
+    )
+
+    async def scenario():
+        client = mock_client(lambda request: image_response(PNG))
+        try:
+            return await download_image(
+                "https://cdn.example.com/a.png", settings, client=client
+            )
+        finally:
+            await client.aclose()
+
+    assert run(scenario()).path.exists()
 
 
 # ----------------------------------------------------------------------

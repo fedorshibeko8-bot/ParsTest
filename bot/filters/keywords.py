@@ -1,18 +1,20 @@
 """Отбор новостей по ключевым словам (задача T04).
 
-Правила из п. 3 ТЗ:
+Правила из п. 3 ТЗ и расширение «вся игровая индустрия»:
 
 * проверяются заголовок и лид (лид уже очищен от HTML и обрезан до ~200
   символов в :mod:`bot.parsers.rss`);
-* список ключей конфигурируемый — :attr:`bot.config.Settings.news_keywords`
-  (переменная ``NEWS_KEYWORDS``), по умолчанию «GTA 6», «GTA VI»,
-  «Grand Theft Auto», «Rockstar»;
-* регистр не важен;
-* допускаются варианты написания: «GTA-6», «GTA6», «GTA–6», «(GTA VI)»;
+* ``NEWS_FILTER_MODE=include`` — пропускаем только совпадения с
+  ``NEWS_KEYWORDS`` (по умолчанию GTA 6 / GTA VI / Grand Theft Auto /
+  Rockstar);
+* ``NEWS_FILTER_MODE=exclude`` — пропускаем всё, кроме
+  ``NEWS_EXCLUDE_KEYWORDS`` (скидки, «как смотреть», кассовые сборы);
+* регистр не важен, допускаются варианты написания: «GTA-6», «GTA6»,
+  «GTA–6», «(GTA VI)»;
 * никакого LLM — только строковый поиск.
 
 Модуль не знает ни о сети, ни о БД: на вход подаются строки, на выходе —
-совпадение и список найденных ключей (последнее пригодится в логах T07).
+решение и список найденных ключей (последнее пригодится в логах).
 """
 
 from __future__ import annotations
@@ -21,6 +23,8 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Iterable
+
+from bot.config import Settings
 
 # Разделители, которые могут стоять между словами ключа:
 # «GTA 6», «GTA-6», «GTA_6», «GTA–6», «GTA.6» — всё один ключ.
@@ -143,11 +147,46 @@ def is_relevant(title: str, lead: str, keywords: Iterable[str]) -> bool:
     return bool(find_keywords(title, lead, keywords))
 
 
+@dataclass(frozen=True, slots=True)
+class FilterDecision:
+    """Итог фильтра: пройдена ли запись и какие слова решили дело.
+
+    ``keywords`` в режиме ``include`` — найденные тематические ключи,
+    в режиме ``exclude`` — найденные слова-исключения. Это полезно в логах:
+    по ним видно, почему новость выброшена, без запуска отладчика.
+    """
+
+    accepted: bool
+    keywords: tuple[str, ...] = ()
+
+
+def filter_decision(title: str, lead: str, settings: Settings) -> FilterDecision:
+    """Решение фильтра по настройкам канала.
+
+    * ``include`` — пропускаем только совпадения с ``news_keywords``;
+    * ``exclude`` — пропускаем всё, кроме совпадений с
+      ``news_exclude_keywords`` (широкий поток новостей индустрии).
+    """
+    if settings.news_filter_mode == "include":
+        hits = find_keywords(title, lead, settings.news_keywords)
+        return FilterDecision(accepted=bool(hits), keywords=hits)
+    hits = find_keywords(title, lead, settings.news_exclude_keywords)
+    return FilterDecision(accepted=not hits, keywords=hits)
+
+
+def should_accept(title: str, lead: str, settings: Settings) -> bool:
+    """Короткая обёртка над :func:`filter_decision`."""
+    return filter_decision(title, lead, settings).accepted
+
+
 __all__ = [
+    "FilterDecision",
     "KeywordMatcher",
     "build_matcher",
     "compile_keyword",
+    "filter_decision",
     "find_keywords",
     "is_relevant",
     "normalize",
+    "should_accept",
 ]

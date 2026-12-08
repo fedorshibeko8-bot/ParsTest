@@ -7,7 +7,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, TypeVar
 
-from bot.config import DEFAULT_NEWS_KEYWORDS, Settings
+from bot.config import (
+    DEFAULT_NEWS_EXCLUDE_KEYWORDS,
+    DEFAULT_NEWS_KEYWORDS,
+    DEFAULT_PRIORITY_KEYWORDS,
+    Settings,
+)
 
 T0 = datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc)
 
@@ -37,8 +42,14 @@ def make_settings(**overrides: Any) -> Settings:
         "admin_ids": (1,),
         "dry_run": True,
         "publish_silent": False,
-        # Отбор новостей
+        # Отбор новостей и объём прохода
         "news_keywords": DEFAULT_NEWS_KEYWORDS,
+        "news_filter_mode": "exclude",
+        "news_exclude_keywords": DEFAULT_NEWS_EXCLUDE_KEYWORDS,
+        "priority_keywords": DEFAULT_PRIORITY_KEYWORDS,
+        "max_posts_per_poll": 3,
+        "max_posts_per_day": 30,
+        "min_free_disk_mb": 300,
         # ИИ
         "gemini_api_key": "",
         "gemini_model": "gemini-test",

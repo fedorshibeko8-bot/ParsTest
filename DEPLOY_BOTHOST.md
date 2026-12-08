@@ -149,6 +149,11 @@ Bothost docs описывают runtime/build-логи в панели и пер
 | `BACKUP_DIR` | `/app/data/backups` |
 | `CHANNEL_ID` | можно оставить пустым при `DRY_RUN=1` |
 | `GEMINI_API_KEY`, `GROQ_API_KEY` | не нужны в `DRY_RUN=1`; задавать только в панели при необходимости |
+| `NEWS_FILTER_MODE` | `exclude` для новостей индустрии; `include` — только по `NEWS_KEYWORDS` |
+| `NEWS_EXCLUDE_KEYWORDS` | можно не задавать: берётся короткий список по умолчанию |
+| `PRIORITY_KEYWORDS` | можно не задавать: по умолчанию GTA 6 / Rockstar |
+| `MAX_POSTS_PER_POLL`, `MAX_POSTS_PER_DAY` | `3` и `30`; при потоке 100+ записей в сутки квоты обязательны |
+| `MIN_FREE_DISK_MB` | `300`; при нехватке места картинки пропускаются, новость остаётся |
 
 Файл `.env` на сервер не загружайте. Для надёжности и ротации 30 дней
 приложение пишет файл лога в `LOGS_DIR`; контейнер также пишет в stdout,

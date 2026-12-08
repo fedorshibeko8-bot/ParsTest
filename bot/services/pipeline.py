@@ -1,18 +1,24 @@
-"""Конвейер новости: лента → фильтр → дедупликация → пост → картинка → анонс.
+"""Конвейер новости: лента → фильтр → ранжирование → квота → пост → анонс.
 
 Задача T11: связать готовые части T03–T07 в один обработчик, который
-получает записи от опроса RSS.
+получает записи от опроса RSS. После перехода на широкий фильтр (режим
+``exclude``) один проход может принести десятки записей, поэтому между
+фильтром и созданием поста появился выбор лучших.
 
-Порядок шагов принципиален и взят из ТЗ:
+Порядок шагов:
 
-1. **фильтр по ключевым словам** — не тратим дедупликацию на нерелевантное;
-2. **дедупликация** — ``check_news`` вызывается **до** ``mark_url_seen``
-   (это делает парсер), чтобы ступень 1 «URL/GUID» работала;
-3. **создание поста** в ``pending`` с оценкой и состоянием дедупликации —
-   серая зона попадёт в карточку с пометкой;
-4. **картинка** — скачивается после создания поста; ошибка не отменяет
-   новость, карточка и публикация работают без фото;
-5. **анонс** — уведомление админам без контента и кнопкой перехвата.
+1. **фильтр** — ``include`` (только ключи) или ``exclude`` (всё, кроме
+   шума); см. :func:`bot.filters.keywords.filter_decision`;
+2. **ранжирование** — приоритетные темы, событийные слова, свежесть;
+3. **квота** — не больше ``MAX_POSTS_PER_POLL`` за проход и
+   ``MAX_POSTS_PER_DAY`` за скользящие 24 часа;
+4. **дедупликация** — ``check_news`` вызывается **до** ``mark_url_seen``:
+   пакетный проход собирает записи с ``mark_seen=False`` и помечает их
+   только после обработки, иначе ступень 1 «URL/GUID» сочла бы дублем всё;
+5. **создание поста** в ``pending`` с оценкой и состоянием дедупликации;
+6. **картинка** — только для отобранных записей; ошибка или нехватка
+   места не отменяет новость, карточка и публикация работают без фото;
+7. **анонс** — уведомление админам без контента и кнопкой перехвата.
 
 Анонсы отправляются **пакетом за один проход опроса**, а не по одному:
 ``announce_posts`` сам оставляет до ``QUEUE_VISIBLE_LIMIT`` самых свежих
@@ -30,16 +36,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
-from typing import Sequence
+from datetime import datetime, timedelta
+from typing import Mapping, Sequence
 
 from aiogram import Bot
 
 from bot.config import Settings
 from bot.db import Database, DuplicatePostError
 from bot.filters.dedup import check_news
-from bot.filters.keywords import is_relevant
-from bot.models import Post
+from bot.filters.keywords import filter_decision
+from bot.models import Post, utcnow
 from bot.parsers.rss import (
     SOURCES,
     FeedItem,
@@ -49,6 +55,7 @@ from bot.parsers.rss import (
 )
 from bot.services.images import try_download_image
 from bot.services.queue import announce_posts
+from bot.services.ranking import rank_items, select_items
 
 logger = logging.getLogger(__name__)
 
@@ -97,8 +104,13 @@ async def process_feed_item(
     Ошибки скачивания картинки не пробрасываются: пост уже создан и
     должен остаться в очереди даже при сбое сети.
     """
-    if not is_relevant(item.title, item.lead, settings.news_keywords):
-        logger.debug("Не по теме: %s", item.title)
+    decision = filter_decision(item.title, item.lead, settings)
+    if not decision.accepted:
+        logger.debug(
+            "Не прошло фильтр (%s): %s",
+            ", ".join(decision.keywords) or settings.news_filter_mode,
+            item.title,
+        )
         return None
 
     verdict = await check_news(
@@ -185,13 +197,81 @@ async def handle_feed_items(
     *,
     now: datetime | None = None,
     budget: ImportBudget | None = None,
+    budgets: Mapping[str, ImportBudget] | None = None,
+    limit: int | None = None,
 ) -> list[Post]:
-    """Обработать пачку записей и один раз анонсировать созданные посты."""
-    created: list[Post] = []
+    """Провести пачку записей через фильтр, ранжирование, квоту и анонс.
+
+    Порядок важен для диска и очереди: сначала отбрасывается явный шум,
+    затем записи сортируются по важности, и только для попавших в квоту
+    создаётся пост и качается картинка. Так широкий поток новостей не
+    забивает очередь и не тратит место на записи, которые всё равно
+    были бы отброшены.
+
+    :param budget: общий бюджет первого прохода (тесты и одиночные вызовы).
+    :param budgets: бюджет по имени источника — так первый проход после
+        установки даёт каждой ленте свою долю мест.
+    :param limit: сколько постов создать за проход; по умолчанию
+        ``MAX_POSTS_PER_POLL``. Суточный остаток считает вызывающий цикл.
+    """
+    moment = now or utcnow()
+    cap = settings.max_posts_per_poll if limit is None else max(0, int(limit))
+
+    accepted: list[FeedItem] = []
+    rejected = 0
     for item in items:
-        post = await process_feed_item(db, settings, item, now=now, budget=budget)
+        decision = filter_decision(item.title, item.lead, settings)
+        if not decision.accepted:
+            rejected += 1
+            logger.debug(
+                "Фильтр отклонил (%s): %s",
+                ", ".join(decision.keywords) or settings.news_filter_mode,
+                item.title,
+            )
+            continue
+        accepted.append(item)
+
+    if rejected:
+        logger.info("Фильтр: принято %d, отклонено %d", len(accepted), rejected)
+
+    ranked = rank_items(
+        accepted, priority_keywords=settings.priority_keywords, now=moment
+    )
+    available = (
+        {source: item_budget.left for source, item_budget in budgets.items()}
+        if budgets is not None
+        else None
+    )
+    selected = select_items(ranked, limit=cap, available_by_source=available)
+
+    if len(ranked) > len(selected):
+        logger.info(
+            "Квота прохода: кандидатов %d, отобрано %d, отложено %d",
+            len(ranked),
+            len(selected),
+            len(ranked) - len(selected),
+        )
+        for entry in ranked[len(selected) : len(selected) + 5]:
+            logger.debug(
+                "Квота отбросила (%.1f): %s", entry.score, entry.item.title
+            )
+
+    created: list[Post] = []
+    for entry in selected:
+        item = entry.item
+        if entry.priority:
+            logger.info(
+                "Приоритет (%s): %s", ", ".join(entry.priority), item.title
+            )
+        item_budget = (
+            budgets.get(item.source) if budgets is not None else budget
+        )
+        post = await process_feed_item(
+            db, settings, item, now=moment, budget=item_budget
+        )
         if post is not None:
             created.append(post)
+
     await announce_created(bot, db, settings, created)
     return created
 
@@ -210,6 +290,54 @@ async def handle_feed_item(
         bot, db, settings, [item], now=now, budget=budget
     )
     return created[0] if created else None
+
+
+async def handle_collected(
+    bot: Bot,
+    db: Database,
+    settings: Settings,
+    items: Sequence[FeedItem],
+    *,
+    budgets: Mapping[str, ImportBudget] | None = None,
+    now: datetime | None = None,
+) -> list[Post]:
+    """Обработать пачку с учётом суточной квоты.
+
+    Квота считается по постам за последние 24 часа, а не по календарным
+    суткам: так после полуночи очередь не получает второй полный лимит
+    за один час. Если остаток нулевой, новые записи не создаются — цикл
+    пометит их просмотренными после возврата, и в очередь они не вернутся.
+    """
+    moment = now or utcnow()
+    created_last_day = await db.count_created_since(
+        moment - timedelta(hours=24)
+    )
+    remaining = max(0, settings.max_posts_per_day - created_last_day)
+    limit = min(settings.max_posts_per_poll, remaining)
+    if limit <= 0:
+        if items:
+            logger.warning(
+                "Суточная квота %d постов исчерпана: пропущено %d новых записей",
+                settings.max_posts_per_day,
+                len(items),
+            )
+        return []
+
+    logger.debug(
+        "Суточная квота: создано %d за 24 ч, осталось %d, лимит прохода %d",
+        created_last_day,
+        remaining,
+        limit,
+    )
+    return await handle_feed_items(
+        bot,
+        db,
+        settings,
+        items,
+        now=moment,
+        budgets=budgets,
+        limit=limit,
+    )
 
 
 # ----------------------------------------------------------------------
@@ -272,24 +400,47 @@ async def poll_news_loop(
                 break
             continue
 
-        created: list[Post] = []
+        collected: list[FeedItem] = []
         keys_by_name = {source.name: source.key for source in due}
 
         async def on_item(item: FeedItem) -> None:
-            key = keys_by_name.get(item.source)
-            budget = first_imports.get(key) if key else None
-            post = await process_feed_item(db, settings, item, budget=budget)
-            if post is not None:
-                created.append(post)
+            # Собираем, а не создаём сразу: решение о квоте принимается
+            # после того, как видны все записи прохода.
+            collected.append(item)
 
         try:
             outcomes: list[PollOutcome] = await poll_all_sources(
-                db, settings, sources=due, on_item=on_item
+                db,
+                settings,
+                sources=due,
+                on_item=on_item,
+                mark_seen=False,
             )
         except Exception:
             # Ошибка БД или бага в конвейере не должна убивать фоновый цикл.
             logger.exception("Проход опроса RSS завершился ошибкой")
             outcomes = []
+
+        budgets = {
+            source.name: first_imports[source.key]
+            for source in due
+            if source.key in first_imports
+        }
+        if collected:
+            try:
+                await handle_collected(
+                    bot, db, settings, collected, budgets=budgets or None
+                )
+            except Exception:
+                # Записи не помечаем: следующий проход попробует их снова.
+                logger.exception("Обработка пачки новостей завершилась ошибкой")
+            else:
+                # Помечаем после обработки, в том числе отброшенные квотой:
+                # иначе они вернулись бы в следующем проходе и заняли места.
+                for item in collected:
+                    await db.mark_url_seen(
+                        item.url, guid=item.guid, source=item.source
+                    )
 
         for outcome in outcomes:
             key = keys_by_name.get(outcome.source, outcome.source)
@@ -304,8 +455,6 @@ async def poll_news_loop(
                 # Лента разобрана — её история больше не «первая».
                 first_imports.pop(key, None)
 
-        await announce_created(bot, db, settings, created)
-
         delay = jitter_delay(settings)
         logger.debug("Следующий проход опроса через %.0f с", delay)
         if await _sleep_or_stop(delay, stop):
@@ -317,6 +466,7 @@ async def poll_news_loop(
 __all__ = [
     "ImportBudget",
     "announce_created",
+    "handle_collected",
     "handle_feed_item",
     "handle_feed_items",
     "poll_news_loop",

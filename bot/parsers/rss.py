@@ -387,16 +387,25 @@ async def _keep_new_items(
     db: Database,
     items: Sequence[FeedItem],
     on_item: ItemCallback | None,
+    *,
+    mark_seen: bool = True,
 ) -> tuple[FeedItem, ...]:
-    """Оставить только невиденные записи и запомнить их в ``seen_urls``."""
+    """Оставить только невиденные записи и, если нужно, запомнить их.
+
+    ``mark_seen=False`` нужен пакетному конвейеру: он сначала копит
+    записи, чтобы выбрать лучшие, и только после обработки помечает
+    просмотренными. Иначе ``check_news`` увидел бы URL уже в ``seen_urls``
+    и принял бы каждую новость за дубль.
+    """
     new_items: list[FeedItem] = []
     for item in items:
         if await db.is_url_seen(item.url, item.guid):
             continue
         if not await _notify(on_item, item):
             continue
-        # INSERT OR IGNORE: пост, созданный подписчиком, уже мог записать URL.
-        await db.mark_url_seen(item.url, guid=item.guid, source=item.source)
+        if mark_seen:
+            # INSERT OR IGNORE: пост, созданный подписчиком, уже мог записать URL.
+            await db.mark_url_seen(item.url, guid=item.guid, source=item.source)
         new_items.append(item)
     return tuple(new_items)
 
@@ -408,6 +417,7 @@ async def poll_source(
     *,
     client: httpx.AsyncClient | None = None,
     on_item: ItemCallback | None = None,
+    mark_seen: bool = True,
 ) -> PollOutcome:
     """Опросить один источник: скачать, разобрать, записать новинки.
 
@@ -417,6 +427,8 @@ async def poll_source(
     :param client: готовый клиент (в тестах — с ``httpx.MockTransport``);
         если не задан, создаётся и закрывается внутри.
     :param on_item: подписчик на каждую новую запись (T05/T07).
+    :param mark_seen: помечать ли записи в ``seen_urls`` сразу; ``False``
+        оставляет это вызывающему (пакетный конвейер).
     """
     own_client = client is None
     if client is None:
@@ -443,7 +455,9 @@ async def poll_source(
             logger.error("Лента %s не разобрана: %s", source.name, exc)
             return PollOutcome(source=source.name, entries=0, error=str(exc))
 
-        new_items = await _keep_new_items(db, items, on_item)
+        new_items = await _keep_new_items(
+            db, items, on_item, mark_seen=mark_seen
+        )
         if new_items:
             logger.info(
                 "Источник %s: записей %d, новых %d",
@@ -468,8 +482,13 @@ async def poll_all_sources(
     sources: Sequence[FeedSource] | None = None,
     client: httpx.AsyncClient | None = None,
     on_item: ItemCallback | None = None,
+    mark_seen: bool = True,
 ) -> list[PollOutcome]:
-    """Один проход по всем источникам (параллельно) — ручной запуск и тесты."""
+    """Один проход по всем источникам (параллельно) — ручной запуск и тесты.
+
+    ``mark_seen=False`` используется пакетным конвейером: он сам решит,
+    какие записи считать просмотренными, уже после ранжирования и квоты.
+    """
     source_list = tuple(
         source for source in (SOURCES if sources is None else sources) if source.enabled
     )
@@ -484,7 +503,14 @@ async def poll_all_sources(
         return list(
             await asyncio.gather(
                 *(
-                    poll_source(db, settings, source, client=client, on_item=on_item)
+                    poll_source(
+                        db,
+                        settings,
+                        source,
+                        client=client,
+                        on_item=on_item,
+                        mark_seen=mark_seen,
+                    )
                     for source in source_list
                 )
             )

@@ -287,6 +287,36 @@ def test_poll_source_marks_seen_and_skips_repeats(db) -> None:
     assert count == 2  # повторно не пишем
 
 
+def test_poll_source_can_defer_marking_seen(db) -> None:
+    """Пакетный конвейер сам решает, когда запись считать просмотренной."""
+    settings = make_settings()
+
+    async def scenario() -> tuple[PollOutcome, PollOutcome]:
+        async with body_client(fixture("rss_vgc.xml")) as client:
+            first = await poll_source(
+                db, settings, VGC, client=client, mark_seen=False
+            )
+            second = await poll_source(
+                db, settings, VGC, client=client, mark_seen=False
+            )
+        return first, second
+
+    first, second = run(scenario())
+
+    assert len(first.new_items) == 2
+    assert len(second.new_items) == 2
+    assert run(db.get_seen_url(first.new_items[0].url)) is None
+
+    for item in first.new_items:
+        run(db.mark_url_seen(item.url, guid=item.guid, source=item.source))
+
+    async def third() -> PollOutcome:
+        async with body_client(fixture("rss_vgc.xml")) as client:
+            return await poll_source(db, settings, VGC, client=client)
+
+    assert run(third()).new_items == ()
+
+
 def test_poll_source_429_returns_retry_after_and_no_items(db) -> None:
     settings = make_settings()
 

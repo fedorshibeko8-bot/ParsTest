@@ -9,15 +9,23 @@ from __future__ import annotations
 
 import pytest
 
-from bot.config import DEFAULT_NEWS_KEYWORDS, ConfigError, load_settings
+from bot.config import (
+    DEFAULT_NEWS_EXCLUDE_KEYWORDS,
+    DEFAULT_NEWS_KEYWORDS,
+    ConfigError,
+    load_settings,
+)
 from bot.filters.keywords import (
     KeywordMatcher,
     build_matcher,
     compile_keyword,
+    filter_decision,
     find_keywords,
     is_relevant,
     normalize,
+    should_accept,
 )
+from tests.helpers import make_settings
 
 DEFAULT = DEFAULT_NEWS_KEYWORDS
 
@@ -183,3 +191,105 @@ def test_keywords_are_parsed_and_deduplicated(monkeypatch, tmp_path) -> None:
 def test_keywords_with_only_separators_is_config_error(monkeypatch, tmp_path) -> None:
     with pytest.raises(ConfigError):
         _read_settings(monkeypatch, tmp_path, NEWS_KEYWORDS=",,;;  ,")
+
+
+# ----------------------------------------------------------------------
+# Широкий фильтр: include / exclude
+# ----------------------------------------------------------------------
+def test_exclude_mode_accepts_ordinary_industry_news() -> None:
+    settings = make_settings(news_filter_mode="exclude")
+
+    assert should_accept(
+        "Nintendo announces a new console",
+        "The company показала устройство на презентации.",
+        settings,
+    )
+
+
+def test_exclude_mode_drops_deals() -> None:
+    settings = make_settings(news_filter_mode="exclude")
+
+    decision = filter_decision("Best gaming deals of the week", "", settings)
+
+    assert decision.accepted is False
+    assert "deals" in decision.keywords
+
+
+def test_exclude_mode_respects_word_boundaries() -> None:
+    settings = make_settings(
+        news_filter_mode="exclude", news_exclude_keywords=("EA",)
+    )
+
+    assert should_accept("Each studio showed a game", "", settings) is True
+    assert should_accept("EA announces a new game", "", settings) is False
+
+
+def test_exclude_mode_with_empty_list_accepts_everything() -> None:
+    settings = make_settings(
+        news_filter_mode="exclude", news_exclude_keywords=()
+    )
+
+    assert should_accept("Best deals and discounts", "", settings) is True
+
+
+def test_include_mode_is_unchanged() -> None:
+    settings = make_settings(news_filter_mode="include")
+
+    assert should_accept("GTA 6 gets a trailer", "", settings) is True
+    assert should_accept("Nintendo announces a console", "", settings) is False
+
+
+# ----------------------------------------------------------------------
+# Конфигурация широкого фильтра и квот
+# ----------------------------------------------------------------------
+def test_filter_settings_have_expected_defaults(monkeypatch, tmp_path) -> None:
+    for name in (
+        "NEWS_FILTER_MODE",
+        "NEWS_EXCLUDE_KEYWORDS",
+        "PRIORITY_KEYWORDS",
+        "MAX_POSTS_PER_POLL",
+        "MAX_POSTS_PER_DAY",
+        "MIN_FREE_DISK_MB",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    settings = _read_settings(monkeypatch, tmp_path)
+
+    assert settings.news_filter_mode == "exclude"
+    assert settings.news_exclude_keywords == DEFAULT_NEWS_EXCLUDE_KEYWORDS
+    assert settings.priority_keywords == DEFAULT_NEWS_KEYWORDS
+    assert settings.max_posts_per_poll == 3
+    assert settings.max_posts_per_day == 30
+
+
+def test_filter_settings_are_parsed(monkeypatch, tmp_path) -> None:
+    settings = _read_settings(
+        monkeypatch,
+        tmp_path,
+        NEWS_FILTER_MODE="EXCLUDE",
+        NEWS_EXCLUDE_KEYWORDS="deal; sale,deal",
+        PRIORITY_KEYWORDS="GTA 6, Zelda",
+        MAX_POSTS_PER_POLL="5",
+        MAX_POSTS_PER_DAY="40",
+        MIN_FREE_DISK_MB="150",
+    )
+
+    assert settings.news_filter_mode == "exclude"
+    assert settings.news_exclude_keywords == ("deal", "sale")
+    assert settings.priority_keywords == ("GTA 6", "Zelda")
+    assert settings.max_posts_per_poll == 5
+    assert settings.max_posts_per_day == 40
+    assert settings.min_free_disk_mb == 150
+
+
+def test_exclude_list_can_be_disabled_with_dash(monkeypatch, tmp_path) -> None:
+    settings = _read_settings(
+        monkeypatch, tmp_path, NEWS_EXCLUDE_KEYWORDS="-"
+    )
+
+    assert settings.news_exclude_keywords == ()
+
+
+def test_unknown_filter_mode_is_config_error(monkeypatch, tmp_path) -> None:
+    with pytest.raises(ConfigError):
+        _read_settings(monkeypatch, tmp_path, NEWS_FILTER_MODE="allow")
